@@ -37,12 +37,17 @@ type Clock struct {
 	// whether a usable anchor (positive rate) has been recorded.
 	anchor    Anchor
 	anchorSet bool
-	// carried reports that the anchor survived a grandmaster change and is
-	// held in local monotonic time: carriedNs is the local time at which
-	// anchor.Frame plays. The sender's timeline does not move when the group
-	// elects a new grandmaster, so the frames keep their local presentation
-	// times until the new master's offset settles and the anchor is rebased
-	// onto it.
+	// anchorAtNs is the local time the clock had last seen when the anchor
+	// arrived, zero when it had seen none. A sender anchors a frame it is
+	// about to play, so the anchor's own local time lies near it under the
+	// offset of the time base the anchor is in (see anchorNear).
+	anchorAtNs uint64
+	// carried reports that the anchor survived a change of grandmaster or of
+	// the Sync source's time base and is held in local monotonic time:
+	// carriedNs is the local time at which anchor.Frame plays. The sender's
+	// timeline does not move when the group elects a new grandmaster, so the
+	// frames keep their local presentation times until the new offset
+	// settles and the anchor is rebased onto it.
 	carried   bool
 	carriedNs uint64
 
@@ -87,7 +92,17 @@ const stepConfirm = 4
 type Step struct {
 	Source       [8]byte
 	FromNs, ToNs int64
+	// Carried reports that the playback anchor is kept in local time until
+	// the offset settles in the new time base.
+	Carried bool
 }
+
+// anchorWindow is how far an anchor's local time may lie from the moment the
+// anchor arrived and still count as being in the offset's time base. Senders
+// anchor a frame within a couple of seconds of playing it, a delay burst
+// moves the offset by less than this, and two clocks' epochs differ by far
+// more.
+const anchorWindow int64 = 10_000_000_000
 
 // SourceChange describes a switch of the clock whose Sync messages drive the
 // offset, without a change of grandmaster.
@@ -111,8 +126,8 @@ func (c *Clock) SetSourceChangeHandler(f func(SourceChange)) {
 	c.onSourceChange = f
 }
 
-// rebaseSamples is how many Follow_Up samples from a new grandmaster the
-// offset average takes before a carried anchor moves onto it. The first
+// rebaseSamples is how many Follow_Up samples from a new grandmaster or time
+// base the offset average takes before a carried anchor moves onto it. The first
 // sample is a single one-way measurement; rebasing on it would keep its
 // network delay as a permanent playback offset. At Apple's 125 ms Sync
 // interval this is two seconds, during which the local clock drifts by
@@ -354,6 +369,16 @@ func (c *Clock) HandleSync(m Message, localNs uint64) {
 // adopted directly. A sample more than stepThreshold away is ignored as a
 // delay spike unless stepConfirm consecutive samples agree, which steps the
 // offset to the source's new time base.
+//
+// The Sync source moves to another time base mid-stream when it stops being
+// the grandmaster and follows another clock: its Sync carries the new epoch
+// at once, while its Announce replaces the grandmaster only after
+// masterHold. The anchor is still in the old epoch and the sender does not
+// send another, so a step that takes the offset away from the anchor carries
+// it in local time, as a grandmaster change does. An anchor that only fits
+// the new time base was waiting for the step, and a step small enough to
+// leave the anchor in place is a delay burst that steps back; neither is
+// carried.
 func (c *Clock) HandleFollowUp(m Message, localNs uint64) {
 	c.mu.Lock()
 	step, notify := c.followUp(m, localNs)
@@ -387,11 +412,20 @@ func (c *Clock) followUp(m Message, localNs uint64) (*Step, func(Step)) {
 			return nil, nil
 		}
 		step = &Step{Source: c.sourceID, FromNs: c.offsetNs, ToNs: raw}
+		if c.anchorSet && !c.carried && c.anchorNear(c.offsetNs) && !c.anchorNear(raw) {
+			c.carriedNs = uint64(int64(c.anchor.MasterNs) - c.offsetNs)
+			c.carried = true
+		}
+		step.Carried = c.anchorSet && c.carried
+		c.samples = 0   // a carried anchor waits for the new time base to settle
 		c.valid = false // adopt raw below
 	}
 	c.stepCount = 0
 	c.localNs = localNs
 	c.samples++
+	if c.anchorSet && c.anchorAtNs == 0 {
+		c.anchorAtNs = localNs
+	}
 
 	if !c.valid {
 		c.offsetNs = raw
@@ -403,13 +437,19 @@ func (c *Clock) followUp(m Message, localNs uint64) (*Step, func(Step)) {
 		c.offsetNs += (raw - c.offsetNs) / 8
 	}
 	if c.carried && c.samples >= rebaseSamples {
-		// Move the carried anchor onto the new master: the same frame, the
+		// Move the carried anchor onto the new offset: the same frame, the
 		// same local presentation time, expressed in the new epoch.
 		c.anchor.MasterNs = uint64(int64(c.carriedNs) + c.offsetNs)
 		c.anchor.ClockID = c.masterID
 		c.carried = false
 	}
 	return step, c.onStep
+}
+
+// anchorNear reports whether offsetNs places the anchor's frame within
+// anchorWindow of the local time at which the anchor arrived.
+func (c *Clock) anchorNear(offsetNs int64) bool {
+	return c.anchorAtNs != 0 && abs(int64(c.anchor.MasterNs)-offsetNs-int64(c.anchorAtNs)) <= anchorWindow
 }
 
 func abs(n int64) int64 {
@@ -479,6 +519,7 @@ func (c *Clock) SetAnchor(a Anchor) {
 	notify, event := c.selectTimeline(a.ClockID)
 	c.anchor = a
 	c.anchorSet = true
+	c.anchorAtNs = max(c.localNs, c.lastAnnounceNs)
 	c.carried = false
 	c.mu.Unlock()
 	if notify != nil {
@@ -529,6 +570,7 @@ func (c *Clock) ChangeRate(frame uint32, rate int) {
 	if !c.anchorSet || rate <= 0 || rate == c.anchor.Rate {
 		return
 	}
+	before := c.anchor.MasterNs
 	if c.carried {
 		ns, ok := c.carriedAnchor().MasterTime(frame)
 		if !ok {
@@ -543,6 +585,10 @@ func (c *Clock) ChangeRate(frame uint32, rate int) {
 		}
 		c.anchor.MasterNs = ns
 	}
+	if c.anchorAtNs != 0 {
+		// The anchor is now the transition frame, later by this much.
+		c.anchorAtNs += c.anchor.MasterNs - before
+	}
 	c.anchor.Frame = frame
 	c.anchor.Rate = rate
 }
@@ -555,8 +601,8 @@ func (c *Clock) carriedAnchor() Anchor {
 }
 
 // Anchor returns the most recent playback anchor and whether one is set.
-// While an anchor is carried across a grandmaster change, MasterNs still
-// refers to the previous grandmaster's epoch.
+// While an anchor is carried across a grandmaster change or a step, MasterNs
+// still refers to the previous epoch.
 func (c *Clock) Anchor() (Anchor, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -567,8 +613,8 @@ func (c *Clock) Anchor() (Anchor, bool) {
 // the RTP frame with timestamp frame should be presented. It combines the
 // playback anchor (RTP timestamp -> grandmaster time) with the offset estimate
 // (grandmaster time -> local time), and returns ok=false when either the
-// anchor or the offset estimate is unavailable. An anchor carried across a
-// grandmaster change is already in local time and needs no offset.
+// anchor or the offset estimate is unavailable. A carried anchor is already
+// in local time and needs no offset.
 func (c *Clock) FrameLocalTime(frame uint32) (uint64, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

@@ -204,7 +204,7 @@ func (r *Receiver) startPTP(ctx context.Context) {
 		r.log.Info("PTP sync source changed to the grandmaster", "from", fmt.Sprintf("%x", e.From), "to", fmt.Sprintf("%x", e.To))
 	})
 	r.ptpClock.SetStepHandler(func(e ptp.Step) {
-		r.log.Info("PTP clock stepped", "source", fmt.Sprintf("%x", e.Source), "stepMs", (e.ToNs-e.FromNs)/1_000_000)
+		r.log.Info("PTP clock stepped", "source", fmt.Sprintf("%x", e.Source), "stepMs", (e.ToNs-e.FromNs)/1_000_000, "anchorCarried", e.Carried)
 	})
 	group, err := ptp.ListenGroup(r.cfg.Interfaces, r.ptpClock)
 	if err != nil {

@@ -155,9 +155,9 @@ func TestGrandmasterFlapKeepsCarriedAnchor(t *testing.T) {
 	}
 }
 
-// A source whose time jumps (for example a relay rejoining the grandmaster's
-// timeline) must move the offset at once instead of averaging toward the new
-// time base for many seconds, during which every block plays at the wrong time.
+// A source whose time jumps must move the offset at once instead of averaging
+// toward the new time base for many seconds, during which every block plays
+// at the wrong time. An anchor that was playing keeps its local time.
 func TestClockStepsToNewTimeBase(t *testing.T) {
 	c := NewClock()
 	var steps []Step
@@ -172,12 +172,173 @@ func TestClockStepsToNewTimeBase(t *testing.T) {
 	if offset, _ := c.Offset(); offset != 50_000_000_000_000 {
 		t.Fatalf("offset moved before the jump was confirmed: %d", offset)
 	}
-	followUp(c, local, 5_000_000_000, 1)
+	local = followUp(c, local, 5_000_000_000, 1)
 	if offset, _ := c.Offset(); offset != 5_000_000_000 {
 		t.Fatalf("offset after step = %d, want 5s", offset)
 	}
-	if len(steps) != 1 || steps[0].FromNs != 50_000_000_000_000 || steps[0].ToNs != 5_000_000_000 {
+	if len(steps) != 1 || steps[0] != (Step{FromNs: 50_000_000_000_000, ToNs: 5_000_000_000, Carried: true}) {
 		t.Fatalf("steps = %+v", steps)
+	}
+	if due, ok := c.FrameLocalTime(0); !ok || due != 101_000_000_000 {
+		t.Fatalf("due after step = %d, %v; want 101s", due, ok)
+	}
+	followUp(c, local, 5_000_000_000, rebaseSamples)
+	if a, _ := c.Anchor(); a.MasterNs != 106_000_000_000 {
+		t.Fatalf("anchor after rebase = %+v, want 106s in the new time base", a)
+	}
+	if due, ok := c.FrameLocalTime(0); !ok || due != 101_000_000_000 {
+		t.Fatalf("due after rebase = %d, %v; want 101s", due, ok)
+	}
+}
+
+// A sender that is its own grandmaster starts following another clock
+// mid-stream. Its Sync moves to that clock's epoch at once; its Announce names
+// the new grandmaster, which takes over after masterHold. The sender does not
+// send another anchor, so the frames keep their local times throughout.
+func TestSourceJoiningAnotherGrandmasterKeepsSchedule(t *testing.T) {
+	c := NewClock()
+	sender, other := [8]byte{1}, [8]byte{2}
+	var steps []Step
+	var changes []MasterChange
+	c.SetStepHandler(func(s Step) { steps = append(steps, s) })
+	c.SetMasterChangeHandler(func(e MasterChange) { changes = append(changes, e) })
+
+	local := uint64(100_000_000_000)
+	announce(c, sender, local)
+	const own = 2_500_000_000_000_000 // the sender's clock has run for 29 days
+	local = followUpFrom(c, sender, local, own, 8)
+	c.SetAnchor(Anchor{Frame: 1000, MasterNs: 101_000_000_000 + own, Rate: 44100, ClockID: sender})
+	const frame = 1000 + 44100 // plays at local 102s
+	check := func(when string) {
+		t.Helper()
+		if due, ok := c.FrameLocalTime(frame); !ok || due != 102_000_000_000 {
+			t.Fatalf("FrameLocalTime %s = %d, %v; want 102s", when, due, ok)
+		}
+	}
+	check("before")
+
+	const epoch = 5_000_000_000 // the other clock started much later
+	relayed := Message{Header: Header{ClockID: sender}, Grandmaster: other}
+	announce(c, sender, local)
+	left := local
+	local = followUpFrom(c, sender, local, epoch, stepConfirm-1)
+	check("before the step is confirmed")
+	c.HandleAnnounce(relayed, local)
+	local = followUpFrom(c, sender, local, epoch, 1)
+	if len(steps) != 1 || !steps[0].Carried {
+		t.Fatalf("steps = %+v, want one that carried the anchor", steps)
+	}
+	check("after the step")
+
+	// The offset settles before the sender's own grandmaster times out.
+	local = followUpFrom(c, sender, local, epoch, rebaseSamples)
+	if a, _ := c.Anchor(); a.MasterNs != 101_000_000_000+epoch {
+		t.Fatalf("anchor after rebase = %+v", a)
+	}
+	check("after the rebase")
+	if len(changes) != 0 {
+		t.Fatalf("grandmaster changed inside masterHold: %+v", changes)
+	}
+
+	c.HandleAnnounce(relayed, left+masterHold)
+	if len(changes) != 1 || changes[0] != (MasterChange{From: sender, To: other, Carried: true}) {
+		t.Fatalf("master changes = %+v", changes)
+	}
+	check("after the grandmaster change")
+	followUpFrom(c, sender, left+masterHold, epoch, rebaseSamples)
+	if a, _ := c.Anchor(); a.ClockID != other || a.MasterNs != 101_000_000_000+epoch {
+		t.Fatalf("anchor on the new grandmaster = %+v", a)
+	}
+	check("on the new grandmaster")
+	if len(steps) != 1 {
+		t.Fatalf("steps = %+v", steps)
+	}
+}
+
+// The grandmaster change can also land before the stepped offset settles.
+func TestGrandmasterChangeWhileStepIsCarried(t *testing.T) {
+	c := NewClock()
+	sender, other := [8]byte{1}, [8]byte{2}
+	local := uint64(100_000_000_000)
+	announce(c, sender, local)
+	local = followUpFrom(c, sender, local, 5_000_000_000, 8)
+	c.SetAnchor(Anchor{Frame: 0, MasterNs: 106_000_000_000, Rate: 48000, ClockID: sender})
+
+	const epoch = 7_000_000_000_000
+	local = followUpFrom(c, sender, local, epoch, stepConfirm+2)
+	c.HandleAnnounce(Message{Header: Header{ClockID: sender}, Grandmaster: other}, 100_000_000_000+masterHold)
+	if got := c.Info().MasterID; got != other {
+		t.Fatalf("master = %x, want %x", got, other)
+	}
+	for range 2 * rebaseSamples {
+		if due, ok := c.FrameLocalTime(0); !ok || due != 101_000_000_000 {
+			t.Fatalf("FrameLocalTime = %d, %v; want 101s", due, ok)
+		}
+		local = followUpFrom(c, sender, local, epoch, 1)
+	}
+	if a, _ := c.Anchor(); a.ClockID != other || a.MasterNs != 101_000_000_000+epoch {
+		t.Fatalf("anchor on the new grandmaster = %+v", a)
+	}
+}
+
+// An anchor that arrives while the Sync source is still in a time base of its
+// own only fits the grandmaster's. The step that brings the source onto it is
+// what makes the anchor right, so it must not be carried.
+func TestStepOntoAnchorTimeBaseIsNotCarried(t *testing.T) {
+	c := NewClock()
+	gm, relay := [8]byte{1}, [8]byte{2}
+	var steps []Step
+	c.SetStepHandler(func(s Step) { steps = append(steps, s) })
+	local := uint64(100_000_000_000)
+	c.HandleAnnounce(Message{Header: Header{ClockID: relay}, Grandmaster: gm}, local)
+	local = followUpFrom(c, relay, local, 7_000_000_000_000, 8)
+	c.SetAnchor(Anchor{Frame: 0, MasterNs: 106_000_000_000, Rate: 48000, ClockID: gm})
+
+	followUpFrom(c, relay, local, 5_000_000_000, stepConfirm)
+	if len(steps) != 1 || steps[0].Carried {
+		t.Fatalf("steps = %+v, want one that left the anchor alone", steps)
+	}
+	if due, ok := c.FrameLocalTime(0); !ok || due != 101_000_000_000 {
+		t.Fatalf("FrameLocalTime = %d, %v; want 101s", due, ok)
+	}
+}
+
+// A delay burst long enough to step the offset steps back when it clears.
+// The anchor stays in the grandmaster's time, so no error outlives the burst.
+func TestDelayBurstStepLeavesAnchor(t *testing.T) {
+	c := NewClock()
+	var steps []Step
+	c.SetStepHandler(func(s Step) { steps = append(steps, s) })
+	local := followUp(c, 100_000_000_000, 1_000_000_000, 8)
+	anchor := Anchor{Frame: 0, MasterNs: 102_000_000_000, Rate: 48000}
+	c.SetAnchor(anchor)
+
+	local = followUp(c, local, 1_000_000_000-400_000_000, stepConfirm) // 400 ms late
+	local = followUp(c, local, 1_000_000_000, stepConfirm)
+	if len(steps) != 2 || steps[0].Carried || steps[1].Carried {
+		t.Fatalf("steps = %+v, want two that left the anchor alone", steps)
+	}
+	followUp(c, local, 1_000_000_000, rebaseSamples)
+	if a, _ := c.Anchor(); a != anchor {
+		t.Fatalf("anchor = %+v, want %+v", a, anchor)
+	}
+	if due, ok := c.FrameLocalTime(0); !ok || due != 101_000_000_000 {
+		t.Fatalf("FrameLocalTime = %d, %v; want 101s", due, ok)
+	}
+}
+
+// A rate change moves the anchor to the transition frame, which may play
+// long after the anchor arrived. A later step still carries it.
+func TestStepAfterRateChangeCarriesAnchor(t *testing.T) {
+	c := NewClock()
+	local := followUp(c, 100_000_000_000, 5_000_000_000, 8)
+	c.SetAnchor(Anchor{Frame: 1000, MasterNs: 106_000_000_000, Rate: 44100})
+	const transition = 1000 + 60*44100 // plays at local 161s
+	c.ChangeRate(transition, 48000)
+
+	followUp(c, local, 7_000_000_000_000, stepConfirm)
+	if due, ok := c.FrameLocalTime(transition + 48000); !ok || due != 162_000_000_000 {
+		t.Fatalf("FrameLocalTime = %d, %v; want 162s", due, ok)
 	}
 }
 
