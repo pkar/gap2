@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install the newest published release, including prereleases. Set
+# Install the latest published release. Set
 # GAP2_VERSION to pin a tag or GAP2_INSTALL_DIR to choose a destination.
 set -eu
 
@@ -20,8 +20,8 @@ case "$arch" in x86_64) arch=amd64 ;; aarch64|arm64) arch=arm64 ;; esac
 tag=${GAP2_VERSION:-}
 if [ -z "$tag" ]; then
   curl -fsSL -H 'Accept: application/vnd.github+json' \
-    -o "$tmp/releases.json" "https://api.github.com/repos/$repo/releases?per_page=1" \
-    || fail "could not list releases"
+    -o "$tmp/releases.json" "https://api.github.com/repos/$repo/releases/latest" \
+    || fail "could not find the latest release"
   tag=$(sed -n 's/^[[:space:]]*"tag_name": *"\([^"]*\)".*/\1/p' "$tmp/releases.json" | sed -n '1p')
 fi
 case "$tag" in v[0-9]*) ;; *) fail "no valid release tag found" ;; esac

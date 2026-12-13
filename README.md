@@ -1,6 +1,6 @@
 # gap2
 
-A pure-Go AirPlay 2 audio receiver with an importable module and standalone command. This is a prerelease: it works with tested Apple TV audio streams, but broader device compatibility is still being validated.
+A pure-Go AirPlay 2 audio receiver with an importable module and standalone command. It works with tested Apple TV audio streams; broader device compatibility is still being validated.
 
 ## Install
 
@@ -9,7 +9,7 @@ curl -fsSLO https://raw.githubusercontent.com/pkar/gap2/main/install.sh
 sh install.sh
 ```
 
-The installer puts `airplay2-receiver` in `~/.local/bin`. It downloads the newest release (including prereleases), verifies its SHA-256 checksum, and builds from source with Go 1.24+ when no binary matches. Set `GAP2_VERSION` to pin a tag or `GAP2_INSTALL_DIR` to choose another directory. It does not configure an audio device or service.
+The installer puts `airplay2-receiver` in `~/.local/bin`. It downloads the latest release, verifies its SHA-256 checksum, and builds from source with Go 1.24+ when no binary matches. Set `GAP2_VERSION` to pin a tag or `GAP2_INSTALL_DIR` to choose another directory. It does not configure an audio device or service.
 
 To build locally instead, run `make install`; `BINDIR` and `PREFIX` override its destination.
 
