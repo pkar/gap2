@@ -46,6 +46,10 @@ make cross
 
 `GAP2_NETWORK_TEST=1 go test ./internal/media` runs real TCP reset recovery tests. `GAP2_SOAK_DURATION=30m go test ./internal/stream -run TestBufferedLongPlayback -v -timeout=10m` runs an accelerated codec-switch replay. Neither replaces listening on real hardware.
 
+## Security
+
+Report a hole privately, as `SECURITY.md` says. gap2 is a speaker on the network: anything that reaches its control port can play to it.
+
 ## License
 
-No license has been selected. The code is all rights reserved until one is chosen.
+MIT (`LICENSE`), Copyright (c) 2026 pkar. `NOTICE` lists what's included from others.

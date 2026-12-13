@@ -58,5 +58,5 @@ jobs:
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then
             release_flags+=(--prerelease)
           fi
-          gh release create "$GITHUB_REF_NAME" dist/* \
+          gh release create "$GITHUB_REF_NAME" dist/* LICENSE NOTICE \
             --verify-tag --title "$GITHUB_REF_NAME" --generate-notes "${release_flags[@]}"
