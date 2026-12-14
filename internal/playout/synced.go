@@ -9,9 +9,17 @@ import (
 	"github.com/pkar/gap2/pcm"
 )
 
-// sleepChunk bounds how long a single timer wait lasts so context cancellation
-// is observed promptly while still sleeping in coarse, low-overhead chunks.
+// sleepChunk is how often a waiting block looks at its deadline again. The
+// deadline moves when the sender replaces the anchor or the clock offset is
+// re-estimated, and neither tells the block that is waiting.
 const sleepChunk = 10 * time.Millisecond
+
+// finalSleep is the longest wait slept in one piece. In a running stream each
+// block is due one block after the last, 8ms to 23ms away, and waking every
+// sleepChunk on the way there tripled the timer wakeups. A flush, pause or
+// resume wakes the block at once; an anchor replaced without one is seen up
+// to finalSleep late instead of sleepChunk.
+const finalSleep = 3 * sleepChunk
 
 // alignTolerance is the deadband for output alignment, which absorbs device
 // position quantization and timer slack instead of chasing every observation.
@@ -56,6 +64,9 @@ type Synced struct {
 	padded     atomic.Int64
 	trimmed    atomic.Int64
 	skew       atomic.Int64
+
+	wakeMu sync.Mutex
+	wake   chan struct{} // closed and replaced by a flush, a pause or a resume
 
 	anchorWait   atomic.Int64 // how long unmapped blocks wait for a deadline
 	unmappedFrom atomic.Int64 // start of the current unmapped spell, ns since syncedEpoch plus one; 0 when mapped
@@ -117,7 +128,7 @@ func NewSynced(sink pcm.Sink, mapFrame func(frame uint32) (uint64, bool), now fu
 	if sink == nil {
 		panic("playout: nil sink")
 	}
-	s := &Synced{sink: sink, mapFrame: mapFrame, now: now}
+	s := &Synced{sink: sink, mapFrame: mapFrame, now: now, wake: make(chan struct{})}
 	if s.mapFrame == nil {
 		s.mapFrame = func(uint32) (uint64, bool) { return 0, false }
 	}
@@ -169,26 +180,61 @@ func (s *Synced) WriteTimed(ctx context.Context, frame uint32, block pcm.Block) 
 // block waits while awaitAnchor allows. It reports stale when the block's
 // deadline is more than maxAhead away.
 func (s *Synced) wait(ctx context.Context, frame uint32, generation uint64) (stale bool, err error) {
-	for generation == s.generation.Load() {
-		delay := sleepChunk
-		if !s.paused.Load() {
-			var ready bool
-			delay, ready, stale = s.remaining(frame)
-			if ready || stale {
-				return stale, nil
-			}
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
 		}
-		timer := time.NewTimer(delay)
+	}()
+	for {
+		// Take the wake channel before reading the state it announces, so a
+		// change after the read still ends the sleep below.
+		wake := s.woken()
+		if generation != s.generation.Load() {
+			return false, nil
+		}
+		if s.paused.Load() {
+			// Nothing but a resume or a flush ends a pause, and both wake.
+			select {
+			case <-ctx.Done():
+				return false, ctx.Err()
+			case <-wake:
+			}
+			continue
+		}
+		delay, ready, stale := s.remaining(frame)
+		if ready || stale {
+			return stale, nil
+		}
+		if timer == nil {
+			timer = time.NewTimer(delay)
+		} else {
+			timer.Reset(delay)
+		}
 		select {
 		case <-ctx.Done():
-			timer.Stop()
 			return false, ctx.Err()
+		case <-wake:
 		case <-timer.C:
 		}
 		// Seek/reconnect can replace the anchor while this packet waits.
 		// Recompute its deadline instead of sleeping against a stale epoch.
 	}
-	return false, nil
+}
+
+// woken returns a channel that is closed at the next flush, pause or resume.
+func (s *Synced) woken() <-chan struct{} {
+	s.wakeMu.Lock()
+	defer s.wakeMu.Unlock()
+	return s.wake
+}
+
+// wakeWaiters ends the sleep of every waiting block so it sees the new state.
+func (s *Synced) wakeWaiters() {
+	s.wakeMu.Lock()
+	defer s.wakeMu.Unlock()
+	close(s.wake)
+	s.wake = make(chan struct{})
 }
 
 // remaining returns how long to sleep before checking frame again, whether its
@@ -222,7 +268,10 @@ func (s *Synced) remaining(frame uint32) (delay time.Duration, ready, stale bool
 	if remain <= 0 {
 		return 0, true, false
 	}
-	return min(time.Duration(remain), sleepChunk), false, false
+	if time.Duration(remain) > finalSleep {
+		return sleepChunk, false, false
+	}
+	return time.Duration(remain), false, false
 }
 
 // align pads or trims block so it plays at its deadline. It is called with mu
@@ -297,6 +346,7 @@ func (s *Synced) Write(ctx context.Context, block pcm.Block) error {
 // Flush discards held and waiting blocks and forwards to the underlying sink.
 func (s *Synced) Flush(ctx context.Context) error {
 	s.generation.Add(1)
+	s.wakeWaiters()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.started.Store(false)
@@ -310,6 +360,7 @@ func (s *Synced) SetPaused(ctx context.Context, paused bool) error {
 	if paused {
 		return s.Flush(ctx)
 	}
+	s.wakeWaiters()
 	return nil
 }
 
