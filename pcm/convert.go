@@ -27,6 +27,7 @@ type Converter struct {
 	// mixed and resampled are scratch buffers reused across writes. They
 	// never leave the converter.
 	mixed, resampled []float64
+	encoded          []byte
 	closed           bool
 }
 
@@ -253,19 +254,11 @@ func (c *Converter) emit(ctx context.Context, tail bool) error {
 			// stream, so the edge clamping below is not needed.
 			taps := c.data[(first-c.base)*int64(n):][:64*n]
 			if n == 2 {
-				var l, r float64
-				for j, w := range kernel {
-					l += taps[2*j] * w
-					r += taps[2*j+1] * w
-				}
+				l, r := dotStereo(taps, kernel)
 				out = append(out, l, r)
 			} else {
 				for ch := 0; ch < n; ch++ {
-					sum := 0.0
-					for j, w := range kernel {
-						sum += taps[j*n+ch] * w
-					}
-					out = append(out, sum)
+					out = append(out, dotStrided(taps[ch:], n, kernel))
 				}
 			}
 		} else {
@@ -300,16 +293,62 @@ func (c *Converter) emit(ctx context.Context, tail bool) error {
 	return c.writeSamples(ctx, out)
 }
 
+// dotStereo returns the two channels of 64 interleaved stereo frames filtered
+// by kernel. A single running sum per channel makes every tap wait for the
+// one before it, which costs several times the multiplies themselves, so each
+// channel keeps four partial sums.
+func dotStereo(taps []float64, kernel *[64]float64) (l, r float64) {
+	var l0, l1, l2, l3, r0, r1, r2, r3 float64
+	k := kernel[:]
+	for len(k) >= 4 && len(taps) >= 8 {
+		l0 += taps[0] * k[0]
+		r0 += taps[1] * k[0]
+		l1 += taps[2] * k[1]
+		r1 += taps[3] * k[1]
+		l2 += taps[4] * k[2]
+		r2 += taps[5] * k[2]
+		l3 += taps[6] * k[3]
+		r3 += taps[7] * k[3]
+		taps, k = taps[8:], k[4:]
+	}
+	return (l0 + l1) + (l2 + l3), (r0 + r1) + (r2 + r3)
+}
+
+// dotStrided filters one channel of 64 interleaved frames: taps starts at that
+// channel's first sample and step is the channel count.
+func dotStrided(taps []float64, step int, kernel *[64]float64) float64 {
+	var s0, s1, s2, s3 float64
+	for j := 0; j < len(kernel); j += 4 {
+		t := taps[j*step:]
+		t = t[:3*step+1]
+		s0 += t[0] * kernel[j]
+		s1 += t[step] * kernel[j+1]
+		s2 += t[2*step] * kernel[j+2]
+		s3 += t[3*step] * kernel[j+3]
+	}
+	return (s0 + s1) + (s2 + s3)
+}
+
 func (c *Converter) writeSamples(ctx context.Context, samples []float64) error {
 	if len(samples) == 0 {
 		return nil
 	}
-	b := Block{Format: c.output, Data: make([]byte, len(samples)*2)}
-	for i, v := range samples {
-		v = math.Max(-32768, math.Min(32767, math.Round(v)))
-		binary.LittleEndian.PutUint16(b.Data[2*i:], uint16(int16(v)))
+	// Sinks do not keep a block after Write returns, so one buffer serves
+	// every write.
+	if cap(c.encoded) < len(samples)*2 {
+		c.encoded = make([]byte, len(samples)*2)
 	}
-	return c.sink.Write(ctx, b)
+	data := c.encoded[:len(samples)*2]
+	for i, v := range samples {
+		v = math.Round(v)
+		if v > 32767 {
+			v = 32767
+		} else if v < -32768 {
+			v = -32768
+		}
+		binary.LittleEndian.PutUint16(data[2*i:], uint16(int16(v)))
+	}
+	return c.sink.Write(ctx, Block{Format: c.output, Data: data})
 }
 func (c *Converter) Flush(ctx context.Context) error {
 	c.mu.Lock()
