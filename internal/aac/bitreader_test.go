@@ -60,3 +60,31 @@ func TestBitReaderBounds(t *testing.T) {
 		t.Fatalf("Read(9) = %v, want ErrShortRead", err)
 	}
 }
+
+// TestBitReaderMatchesBitwise reads every width at every offset, including
+// across the end of the data, against single-bit extraction.
+func TestBitReaderMatchesBitwise(t *testing.T) {
+	data := []byte{0xa5, 0x3c, 0xff, 0x00, 0x81, 0x7e, 0x12, 0xef, 0x55, 0xaa, 0x01, 0x80, 0xc3}
+	for size := 0; size <= len(data); size++ {
+		for pos := 0; pos <= size*8; pos++ {
+			for n := 0; n <= 32; n++ {
+				r := NewBitReader(data[:size])
+				r.pos = pos
+				got, err := r.Read(n)
+				if pos+n > size*8 {
+					if !errors.Is(err, ErrShortRead) || r.pos != pos {
+						t.Fatalf("size %d pos %d Read(%d) = %v at %d, want ErrShortRead in place", size, pos, n, err, r.pos)
+					}
+					continue
+				}
+				var want uint32
+				for i := pos; i < pos+n; i++ {
+					want = want<<1 | uint32(data[i>>3]>>(7-uint(i&7))&1)
+				}
+				if err != nil || got != want || r.pos != pos+n {
+					t.Fatalf("size %d pos %d Read(%d) = %#x, %v at %d; want %#x", size, pos, n, got, err, r.pos, want)
+				}
+			}
+		}
+	}
+}

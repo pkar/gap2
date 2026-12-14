@@ -1,6 +1,9 @@
 package aac
 
-import "errors"
+import (
+	"encoding/binary"
+	"errors"
+)
 
 // Errors returned by BitReader.
 var (
@@ -36,13 +39,27 @@ func (r *BitReader) Read(n int) (uint32, error) {
 	if r.Remaining() < n {
 		return 0, ErrShortRead
 	}
-	var v uint32
-	for i := 0; i < n; i++ {
-		bit := (r.data[r.pos>>3] >> (7 - uint(r.pos&7))) & 1
-		v = v<<1 | uint32(bit)
-		r.pos++
-	}
+	v := r.peek() >> (32 - uint(n))
+	r.pos += n
 	return v, nil
+}
+
+// peek returns the next 32 bits without consuming them, left-aligned and
+// zero-filled past the end of the data.
+func (r *BitReader) peek() uint32 {
+	i := r.pos >> 3
+	var w uint64
+	if i+8 <= len(r.data) {
+		w = binary.BigEndian.Uint64(r.data[i:])
+	} else {
+		for k := i; k < i+8; k++ {
+			w <<= 8
+			if k < len(r.data) {
+				w |= uint64(r.data[k])
+			}
+		}
+	}
+	return uint32(w << uint(r.pos&7) >> 32)
 }
 
 // ReadBit returns the next single bit.

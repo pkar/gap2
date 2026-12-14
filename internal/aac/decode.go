@@ -592,6 +592,9 @@ func parsePulse(r *BitReader, cd *channelData) bool {
 // spectralData Huffman-decodes the quantized coefficients section by section.
 func (d *Decoder) spectralData(r *BitReader, cd *channelData) bool {
 	info := &cd.info
+	if info.numWindowGroups == 1 && info.windowGroupLen[0] == 1 {
+		return d.longSpectralData(r, cd)
+	}
 	gs := groupStarts(info)
 	var tuple [4]int
 	var pos [1024]int
@@ -630,6 +633,37 @@ func (d *Decoder) spectralData(r *BitReader, cd *channelData) bool {
 			}
 			sfb = end
 		}
+	}
+	return true
+}
+
+// longSpectralData is spectralData for a single window, where each section's
+// coefficients are contiguous. Every long-window frame takes this path, and
+// those are nearly all of a stream.
+func (d *Decoder) longSpectralData(r *BitReader, cd *channelData) bool {
+	info := &cd.info
+	var tuple [4]int
+	for sfb := 0; sfb < info.maxSfb; {
+		cb := int(cd.sfbCb[0][sfb])
+		end := sfb
+		for end < info.maxSfb && int(cd.sfbCb[0][end]) == cb {
+			end++
+		}
+		if cb != zeroHCB && cb < 12 {
+			dim := hcbDim[cb-1]
+			spec := cd.spec[info.swb[sfb]:info.swb[end]]
+			for len(spec) > 0 {
+				if err := decodeSpectral(r, cb, tuple[:dim]); err != nil {
+					return false
+				}
+				n := min(dim, len(spec))
+				for t := 0; t < n; t++ {
+					spec[t] = float64(tuple[t])
+				}
+				spec = spec[n:]
+			}
+		}
+		sfb = end
 	}
 	return true
 }

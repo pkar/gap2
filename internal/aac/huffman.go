@@ -21,9 +21,29 @@ var (
 // tree[2k] for a zero bit and tree[2k+1] for a one bit. A slot holds a
 // child node index (> 0), a leaf (negative, encoding the codebook index as
 // -idx-1), or 0 for an unreached path.
+//
+// fast resolves the first huffFastBits bits in one lookup. Most codewords are
+// that short and decode without touching the tree; a longer one continues
+// the walk from the node its prefix reaches.
 type huffBook struct {
 	tree []int32
+	fast [1 << huffFastBits]huffEntry
 }
+
+const huffFastBits = 8
+
+// huffEntry is one fast-table slot: a codeword of bits bits decoding to
+// index value, or with bits 0 the tree node to continue from. Node 0 is the
+// root, which no prefix leads back to, so a zero entry marks a prefix that
+// is not in the book.
+type huffEntry struct {
+	value uint16
+	bits  uint8
+}
+
+// spectralValues holds each spectral codebook's index-to-value decomposition
+// (ISO/IEC 14496-3 section 4.6.3.3), so decoding a tuple costs no division.
+var spectralValues [11][][4]int8
 
 var (
 	spectralBooks   [11]huffBook
@@ -37,6 +57,14 @@ func init() {
 			codes[i] = uint32(c)
 		}
 		spectralBooks[cb] = buildBook(codes, spectralBits[cb])
+		spectralValues[cb] = make([][4]int8, len(codes))
+		for i := range codes {
+			idx := i
+			for d := hcbDim[cb] - 1; d >= 0; d-- {
+				spectralValues[cb][i][d] = int8(idx%hcbMod[cb] - hcbOff[cb])
+				idx /= hcbMod[cb]
+			}
+		}
 	}
 	scalefactorBook = buildBook(scalefactorCodes[:], scalefactorBits[:])
 }
@@ -61,31 +89,61 @@ func buildBook(codes []uint32, bits []uint8) huffBook {
 			node = int(tree[slot])
 		}
 	}
-	return huffBook{tree}
-}
-
-// decode walks the tree one bit at a time and returns the decoded index.
-func (b *huffBook) decode(r *BitReader) (int, error) {
-	node := 0
-	for {
-		bit, err := r.ReadBit()
-		if err != nil {
-			return 0, err
-		}
-		slot := 2 * node
-		if bit {
-			slot++
-		}
-		v := b.tree[slot]
-		switch {
-		case v < 0:
-			return int(-v - 1), nil
-		case v == 0:
-			return 0, ErrBadHuffman
-		default:
-			node = int(v)
+	book := huffBook{tree: tree}
+	for prefix := range book.fast {
+		node := 0
+		for depth := 1; depth <= huffFastBits; depth++ {
+			v := tree[2*node+prefix>>(huffFastBits-depth)&1]
+			if v < 0 {
+				book.fast[prefix] = huffEntry{value: uint16(-v - 1), bits: uint8(depth)}
+				break
+			}
+			if v == 0 {
+				break
+			}
+			if node = int(v); depth == huffFastBits {
+				book.fast[prefix] = huffEntry{value: uint16(node)}
+			}
 		}
 	}
+	return book
+}
+
+// decode returns the index of the next codeword.
+func (b *huffBook) decode(r *BitReader) (int, error) {
+	word := r.peek()
+	remaining := r.Remaining()
+	e := b.fast[word>>(32-huffFastBits)]
+	if e.bits != 0 {
+		if remaining < int(e.bits) {
+			return 0, ErrShortRead
+		}
+		r.pos += int(e.bits)
+		return int(e.value), nil
+	}
+	// A longer codeword continues from the node its prefix reached, a bit at
+	// a time; a prefix outside the book is walked from the root to find
+	// where it leaves. The peeked word outlasts the longest codeword (19
+	// bits), and its zero fill past the end of the data is never used.
+	node, n := int(e.value), huffFastBits
+	if node == 0 {
+		n = 0
+	}
+	for ; n < 32; n++ {
+		if n >= remaining {
+			return 0, ErrShortRead
+		}
+		v := b.tree[2*node+int(word>>(31-uint(n))&1)]
+		if v < 0 {
+			r.pos += n + 1
+			return int(-v - 1), nil
+		}
+		if v == 0 {
+			break
+		}
+		node = int(v)
+	}
+	return 0, ErrBadHuffman
 }
 
 // decodeSpectral reads one codebook tuple into out[:dim], applying the
@@ -100,16 +158,11 @@ func decodeSpectral(r *BitReader, cb int, out []int) error {
 		return err
 	}
 	dim := hcbDim[cb-1]
-	mod := hcbMod[cb-1]
-	for d := dim - 1; d >= 0; d-- {
-		out[d] = idx % mod
-		idx /= mod
+	values := &spectralValues[cb-1][idx]
+	for d := 0; d < dim; d++ {
+		out[d] = int(values[d])
 	}
 	if !hcbUnsigned[cb-1] {
-		off := hcbOff[cb-1]
-		for d := 0; d < dim; d++ {
-			out[d] -= off
-		}
 		return nil
 	}
 	// All nonzero sign bits precede codebook 11's escape magnitudes.

@@ -137,3 +137,61 @@ func TestDecodeEscapeRange(t *testing.T) {
 		t.Fatalf("N=9 escape err = %v, want ErrBadHuffman", err)
 	}
 }
+
+// walkBook is the reference decoder: one bit at a time from the root.
+func walkBook(b *huffBook, r *BitReader) (int, error) {
+	node := 0
+	for {
+		bit, err := r.Read(1)
+		if err != nil {
+			return 0, err
+		}
+		v := b.tree[2*node+int(bit)]
+		switch {
+		case v < 0:
+			return int(-v - 1), nil
+		case v == 0:
+			return 0, ErrBadHuffman
+		}
+		node = int(v)
+	}
+}
+
+// TestHuffmanMatchesTreeWalk checks the table-driven decoder against the
+// bitwise walk on arbitrary bits, at every bit offset and up to the end of
+// the data, where codewords are cut short.
+func TestHuffmanMatchesTreeWalk(t *testing.T) {
+	books := append([]huffBook(nil), spectralBooks[:]...)
+	books = append(books, scalefactorBook)
+	state := uint32(0x2545f491)
+	data := make([]byte, 4096)
+	for i := range data {
+		state ^= state << 13
+		state ^= state >> 17
+		state ^= state << 5
+		data[i] = byte(state >> 11)
+	}
+	for bi := range books {
+		for _, size := range []int{len(data), 9, 3, 2, 1} {
+			got, want := NewBitReader(data[:size]), NewBitReader(data[:size])
+			for {
+				gi, gerr := books[bi].decode(got)
+				wi, werr := walkBook(&books[bi], want)
+				if gi != wi || gerr != werr {
+					t.Fatalf("book %d size %d at bit %d: decode = %d, %v; walk = %d, %v", bi+1, size, want.pos, gi, gerr, wi, werr)
+				}
+				if werr == ErrShortRead {
+					break
+				}
+				if werr != nil {
+					// Step past the invalid prefix and carry on.
+					got.pos++
+				}
+				if werr == nil && got.pos != want.pos {
+					t.Fatalf("book %d size %d: consumed to bit %d, walk to %d", bi+1, size, got.pos, want.pos)
+				}
+				want.pos = got.pos
+			}
+		}
+	}
+}
