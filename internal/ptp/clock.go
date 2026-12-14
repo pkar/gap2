@@ -53,7 +53,7 @@ type Clock struct {
 
 	// stepCount counts consecutive Follow_Up samples that disagree with the
 	// offset by more than stepThreshold and agree with each other; stepRaw is
-	// the latest of them.
+	// the first of them.
 	stepCount int
 	stepRaw   int64
 
@@ -87,6 +87,17 @@ const stepThreshold int64 = 250_000_000
 // settle, and every block scheduled meanwhile plays at the wrong time or is
 // dropped as late.
 const stepConfirm = 4
+
+// stepAgree is how closely those samples must agree with the first of them.
+// A new time base gives the same offset every time, give or take the jitter.
+// A link that stalls for seconds does not: it delivers everything it held at
+// once when it recovers, and each Sync in that burst was sent an interval
+// after the one before, so the offsets climb by 125 ms a sample back to where
+// they were. Taken as steps, that climb moved the schedule seconds late and
+// back in half-second jumps, which starved the output and then dropped the
+// audio that had become late. Under half of Apple's Sync interval tells the
+// two apart.
+const stepAgree int64 = 60_000_000
 
 // Step describes a jump of the offset to a new source time base.
 type Step struct {
@@ -367,8 +378,10 @@ func (c *Clock) HandleSync(m Message, localNs uint64) {
 //
 // and it is smoothed with an exponential moving average. The first sample is
 // adopted directly. A sample more than stepThreshold away is ignored as a
-// delay spike unless stepConfirm consecutive samples agree, which steps the
-// offset to the source's new time base.
+// delay spike unless stepConfirm consecutive samples agree within stepAgree,
+// which steps the offset to the source's new time base. The backlog a
+// stalled link delivers in one burst does not agree with itself and is
+// ignored however long it is.
 //
 // The Sync source moves to another time base mid-stream when it stops being
 // the grandmaster and follows another clock: its Sync carries the new epoch
@@ -402,12 +415,12 @@ func (c *Clock) followUp(m Message, localNs uint64) (*Step, func(Step)) {
 	raw := int64(m.Precise.AsNanos()) + correction - int64(localNs)
 	var step *Step
 	if c.valid && abs(raw-c.offsetNs) > stepThreshold {
-		if c.stepCount > 0 && abs(raw-c.stepRaw) <= stepThreshold {
+		if c.stepCount > 0 && abs(raw-c.stepRaw) <= stepAgree {
 			c.stepCount++
 		} else {
 			c.stepCount = 1
+			c.stepRaw = raw
 		}
-		c.stepRaw = raw
 		if c.stepCount < stepConfirm {
 			return nil, nil
 		}

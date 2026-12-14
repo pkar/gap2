@@ -357,6 +357,75 @@ func TestClockIgnoresDelaySpikes(t *testing.T) {
 	}
 }
 
+// stallBurst feeds the Follow_Up samples a sender spaced 125 ms apart from
+// local time sent on, all delivered together once the link recovers after
+// stall. It returns the local time of the next sample on the working link.
+func stallBurst(c *Clock, sent uint64, offset int64, stall uint64) uint64 {
+	arrive := sent + stall
+	for ; sent < arrive; sent += 125_000_000 {
+		master := uint64(int64(sent) + offset)
+		c.HandleFollowUp(Message{Precise: Timestamp{Seconds: master / 1_000_000_000, Nanos: uint32(master % 1_000_000_000)}}, arrive)
+		arrive += 200_000 // the backlog is read in well under a millisecond each
+	}
+	return sent
+}
+
+// A link that stalls for seconds delivers the Sync messages it held in one
+// burst. Their offsets start a stall late and climb 125 ms a sample, which is
+// no time base to step to: the schedule has to stay where it was.
+func TestClockIgnoresStallBursts(t *testing.T) {
+	const offset = 1_000_000_000
+	for _, stall := range []uint64{600_000_000, 2_837_000_000, 3_737_000_000, 9_957_000_000} {
+		c := NewClock()
+		c.SetStepHandler(func(s Step) { t.Fatalf("%d ms stall stepped the clock: %+v", stall/1_000_000, s) })
+		local := followUp(c, 100_000_000_000, offset, 8)
+		c.SetAnchor(Anchor{Frame: 0, MasterNs: 102_000_000_000, Rate: 48000})
+		for range 5 {
+			local = stallBurst(c, local, offset, stall)
+			// The last one or two of the burst are late by less than
+			// stepThreshold and are averaged like any jitter.
+			if got, _ := c.Offset(); abs(got-offset) > 50_000_000 {
+				t.Fatalf("%d ms stall moved the offset by %d ms", stall/1_000_000, (got-offset)/1_000_000)
+			}
+			local = followUp(c, local, offset, 40)
+			if got, _ := c.Offset(); abs(got-offset) > 1_000_000 {
+				t.Fatalf("offset still %d us off 5 s after a %d ms stall", (got-offset)/1000, stall/1_000_000)
+			}
+		}
+		if due, ok := c.FrameLocalTime(0); !ok || abs(int64(due)-101_000_000_000) > 1_000_000 {
+			t.Fatalf("FrameLocalTime after %d ms stalls = %d, %v; want 101s", stall/1_000_000, due, ok)
+		}
+	}
+}
+
+// A real step is followed through ordinary jitter, and through a stall that
+// delivers the old time base's last samples together with the new one's.
+func TestClockStepsThroughJitterAndStall(t *testing.T) {
+	c := NewClock()
+	var steps []Step
+	c.SetStepHandler(func(s Step) { steps = append(steps, s) })
+	local := followUp(c, 100_000_000_000, 1_000_000_000, 8)
+	local = stallBurst(c, local, 5_000_000_000, 3_000_000_000)
+	if len(steps) != 0 {
+		t.Fatalf("stepped inside the burst: %+v", steps)
+	}
+	for i := range stepConfirm {
+		delay := uint64(10_000_000)
+		if i%2 == 0 {
+			delay = 50_000_000
+		}
+		master := local + 5_000_000_000
+		c.HandleFollowUp(Message{Precise: Timestamp{Seconds: master / 1_000_000_000, Nanos: uint32(master % 1_000_000_000)}}, local+delay)
+		local += 125_000_000
+	}
+	if len(steps) != 1 {
+		t.Fatalf("steps = %+v, want one", steps)
+	}
+	if got, _ := c.Offset(); abs(got-5_000_000_000) > 50_000_000 {
+		t.Fatalf("offset after the step = %d", got)
+	}
+}
+
 // The first Announce may come from a group member relaying the grandmaster.
 // Once the grandmaster announces, its own Sync drives the offset.
 func TestClockPrefersGrandmasterSync(t *testing.T) {
